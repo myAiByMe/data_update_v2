@@ -1,0 +1,138 @@
+# AnimeZone Scraper — avec fallback anti-Cloudflare automatique
+#
+# ⚠️ CE FICHIER DOIT ÊTRE DANS : .github/workflows/scrape.yml
+#    (« workflows » avec un S — dossier caché car commence par un point)
+#
+# Chaîne : run_scrape.py lance scrap.py (cloudscraper).
+#   Si Cloudflare bloque (403 / pages perdues / catalogue vide)
+#   → bascule AUTOMATIQUE sur scrap_experimental.py :
+#     1. curl_cffi (impersonation Chrome, TLS/JA3)
+#     2. cookies cf_clearance via navigateur Playwright intégré
+#     3. ProxyStream : rotation d'IP via proxys HTTP publics
+#        (validateur continu en tâche de fond, tri par vitesse) ← testé ✅
+#     4. relais publics (allorigins → codetabs → r.jina.ai) en dernier
+#   Le push HuggingFace ne se fait qu'avec une DB propre :
+#     - scrap.py a réussi → push via --no-scrap (zéro requête anime-sama)
+#     - fallback réussi  → push direct par scrap_experimental.py
+#   Le state.json enrichi par scrap.py avant le 403 est PRÉSERVÉ
+#   (le fallback retire --pull pour ne pas l'écraser par la version HF).
+
+name: AnimeZone Scraper
+
+on:
+  schedule:
+    # 1 scrape par jour à 04:00 UTC (~06:00 Paris)
+    # (ton ancien rythme hebdo si tu veux revenir : '0 3 * * 1')
+    - cron: '0 4 * * *'
+  # Permet de lancer manuellement depuis l'onglet Actions
+  workflow_dispatch:
+    inputs:
+      max_animes:
+        description: "Limiter le nombre d'animes (0 = tout scrapper)"
+        required: false
+        default: "0"
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    # 6h = cap dur GH Actions. V2.24 : scrap.py respecte en plus une deadline
+    # INTERNE (SAMA_DEADLINE_MINUTES ci-dessous) pour s'arrêter PROPREMENT
+    # avant ce cap — le run #205 (2026-12-25) a été tué à 360 min à 90 % du
+    # scrape : 1 632 ép. récupérés puis perdus, rien pushé (deadlock).
+    timeout-minutes: 360
+    permissions:
+      contents: write  # Requis pour le git push final (commit state.json)
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          # Chromium : navigateur intégré du fallback scrap_experimental.py
+          python -m playwright install --with-deps chromium
+
+      - name: Verify HF_TOKEN is set
+        # Évite de lancer le scraper pour rien si le secret est vide
+        # (arrive souvent quand on oublie de créer le secret)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "❌ HF_TOKEN est vide ! Crée le secret dans Settings → Secrets → Actions"
+            exit 1
+          fi
+          echo "✓ HF_TOKEN présent (${#HF_TOKEN} chars)"
+
+      - name: Tests des parseurs (résilience front-end)
+        # V2.20 — si les parseurs cassent (redesign, régression), on s'arrête
+        # AVANT de scrapper : pas de run inutile, pas de push douteux.
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Rendre state.json inscriptible
+        # Un state.json committé peut être checkouté en lecture seule
+        # (Errno 13 constaté après 97 min de scrape perdues). Le chmod
+        # garantit que le run peut sauvegarder. Idempotent, sans risque.
+        run: |
+          chmod u+w state.json 2>/dev/null || true
+          ls -la state.json || echo "pas de state.json dans le repo (normal si 1er run)"
+
+      - name: Run scraper (fallback auto anti-403)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          # V2.24-F1 — deadline interne scrap.py (arrêt propre + push garanti) :
+          # 280 min = 4h40, marge pour tests + patch + push avant le cap 360.
+          SAMA_DEADLINE_MINUTES: "280"
+          # V2.24-F2 — quarantaine 0 saison (défauts : 3 échecs, 14 jours)
+          # SAMA_ZERO_STRIKES: "3"
+          # SAMA_QUARANTINE_DAYS: "14"
+          # V2.24-F3 — cooldown global lien.php après « endpoint bloqué » (s)
+          # SAMA_LIEN_COOLDOWN: "90"
+        run: |
+          ARGS="--hf $HF_TOKEN --pull --push"
+          # V2.20 — incrémental par défaut (nouvelles fiches + rotation 7 jours)
+          # → run ~100x plus court, moins d'exposition Cloudflare. Pour un
+          # re-scrape complet ponctuel : ajouter --mode full ici.
+          ARGS="$ARGS --mode incremental"
+          MAX="${{ github.event.inputs.max_animes }}"
+          if [ -n "$MAX" ] && [ "$MAX" != "0" ]; then
+            ARGS="$ARGS --max-animes $MAX"
+          fi
+          python run_scrape.py $ARGS
+
+      - name: Backup artifacts (si le push HF échoue)
+        # Récupérable même si le job échoue : DB + state + patchs + dumps diag
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: animezone-db
+          path: |
+            animezone.db
+            state.json
+            manifest.json
+            updates/*.sqlite.gz
+            updates/*.json
+            diagnostics/
+          retention-days: 14
+
+      - name: Commit state.json + diagnostics back to repo (cache/debug)
+        # V2.21 — diagnostics/ contient les dumps des fiches re-scrapées où
+        # AUCUNE saison n'a été détectée (auto_*.html) : les commiter permet
+        # de voir EXACTEMENT ce que le site renvoie pour ces fiches et
+        # d'adapter le parseur sans refaire la requête à la main.
+        # Optionnel : garde une copie du state dans le repo pour debug
+        # Mais la source de vérité reste HuggingFace
+        if: success()
+        run: |
+          git config --global user.name "GitHub Action"
+          git config --global user.email "action@github.com"
+          git add state.json diagnostics/ || true
+          git commit -m "chore: update state.json + diagnostics [skip ci]" || true
+          git push || true
