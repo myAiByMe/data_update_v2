@@ -1,6 +1,26 @@
 #!/usr/bin/env python3
 r"""Scraper Anime-Sama (anime-sama.tv) avec cloudscraper.
 
+V2.27 — STOP aux webtoons (run local V2.26 du 2026-12-26, retour utilisateur) :
+  OBSERVATION : « ça scrappe les webcomiques » + diag dumps du type
+    auto_after-rebirth-i-used-mirror-reversal-for-vengeance.html (0 saison).
+  CAUSE : V2.26 lisait le TYPE des cartes fragment.php dans le TEXTE des
+    badges .as-badge, avec repli heuristique slug (-scan, /scans/, webtoon)
+    puis défaut « Anime ». Les webtoons récents n'ont NI badge texte lisible
+    NI slug marqué (slug simple « after-rebirth-…-vengeance ») → défaut
+    « Anime » → fiche scrapée → 0 saison → dump diag + entrée 0 saison au
+    state → DB → fiches fantômes dans l'app.
+  FIXES (2 couches indépendantes) :
+    - FICHE (déterministe, catch-all) : si le parseur ne trouve AUCUNE saison
+      et que la fiche ne contient que des panneaux scan/webtoon
+      (panneauScan*/panneauWebtoon*, leurres /*…*/ exclus, pas de lien
+      saison-N) → AnimePageScanOnly : fiche ignorée, JAMAIS dumpée en diag,
+      JAMAIS écrite au state ; l'entrée state laissée par un run antérieur
+      (leak V2.26) est PURGÉE — sauf si elle a réellement des saisons.
+    - FRAGMENT : le type est aussi lu dans la CLASSE des badges (design 2025 :
+      as-badge-anime / as-badge-webtoon, cf. parseur as-carte-oeuvre), pas
+      seulement dans leur texte.
+
 V2.26 — Anti-fuite scans sur la route fragment.php (audit du 2026-12-26) :
   La V2.25 posait categories=set() sur les cartes .as-carte[data-url] → le
   filtre scans/webtoons (cats & {"Anime","Film"}) n'excluait RIEN en mode
@@ -1296,6 +1316,14 @@ def _parse_fragment_cards(liste_html: str, site_url: str) -> list[dict]:
         cats: set[str] = set()
         for el in card.find_all(class_=True):
             cls = el.get("class") or []
+            # V2.27 — le type peut être dans la CLASSE du badge (design 2025 :
+            # « as-badge-anime » / « as-badge-webtoon », cf. parseur
+            # as-carte-oeuvre) et pas seulement dans son texte.
+            m = re.search(r"as-badge-(anime|film|scan|scans|webtoon|manga)",
+                          " ".join(cls).lower())
+            if m:
+                cats.add(m.group(1))
+                continue
             if any(c.startswith("as-badge") for c in cls):
                 t = (el.get_text(strip=True) or "").strip()
                 if t.lower() in _FRAG_TYPE_BADGES:
@@ -1568,6 +1596,41 @@ def _is_scan_url(candidate: str) -> bool:
     low = (candidate or "").lower()
     # scans-1, scans1, /scans/, webtoon (tiret optionnel observé chez le site)
     return bool(re.search(r"scans?[-_]?\d|/scans?/|webtoon", low))
+
+
+# ── V2.27 — fiches scan/webtoon PURES (anti-fuite catch-all) ──
+# Un webtoon récent peut entrer au catalogue SANS badge lisible et avec un
+# slug simple (aucun marqueur « scan ») : la détection fiable est le CONTENU
+# de la fiche elle-même — des panneaux scan/webtoon et RIEN d'autre.
+_SCAN_PANEL_RE = re.compile(r"panneau(?:scan|webtoon)\w*\s*\(", re.IGNORECASE)
+
+
+class AnimePageScanOnly(Exception):
+    """V2.27 — la fiche ne contient que du contenu scan/webtoon (pas d'anime)."""
+
+
+def _fiche_est_scan_only(page_html: str) -> bool:
+    """V2.27 — la fiche est-elle un scan/webtoon PUR (aucune saison vidéo) ?
+
+    Vraie si des panneaux scan/webtoon existent et qu'AUCUN autre mécanisme
+    d'anime n'est présent :
+      - pas de panneauAnime/panneauFilm/panneau* renommé hors scan (les
+        leurres /*panneauAnime(...)*/ sont exclus par le strip des
+        commentaires, comme dans parse_seasons_from_page) ;
+      - pas de lien statique vers une saison (fiche anime dont le parseur
+        échouerait → doit rester un cas de diag, pas une exclusion).
+    """
+    html = remove_some_js_comments(page_html or "")
+    if not _SCAN_PANEL_RE.search(html):
+        return False
+    for fn in re.findall(r"(panneau\w*)\s*\(", html):
+        low = fn.lower()
+        if low.startswith(("panneauscan", "panneauwebtoon")):
+            continue
+        return False  # un panneau « vidéo » existe → fiche mixte/anime
+    if re.search(r'href=["\'][^"\']*saison-\d', html, re.IGNORECASE):
+        return False  # saisons en liens statiques → fiche anime à diagnostiquer
+    return True
 
 
 # ── V2.21 — auto-diagnostic : fiches sans saisons détectées ──
@@ -2274,9 +2337,15 @@ async def scrape_anime(
 
     seasons_raw = parse_seasons_from_page(page_html, url)
 
-    # V2.21 — auto-diag : fiche SANS saisons → dump HTML pour analyse
-    # (voir _dump_fiche_sans_saison ; limité à DIAG_MAX_DUMP par run).
     if not seasons_raw:
+        # V2.27 — fiche scan/webtoon PURE (badge fragment absent + slug simple)
+        # : exclusion DÉTERMINISTE avant tout traitement — pas de dump diag
+        # (une fiche webtoon n'est pas une anomalie), pas d'entrée state/DB.
+        if _fiche_est_scan_only(page_html):
+            raise AnimePageScanOnly(
+                f"{url} → fiche scan/webtoon (0 saison vidéo)")
+        # V2.21 — auto-diag : fiche SANS saisons → dump HTML pour analyse
+        # (voir _dump_fiche_sans_saison ; limité à DIAG_MAX_DUMP par run).
         panneau_calls = dict(Counter(
             m for m in re.findall(r"(panneau\w*)\s*\(", page_html)))
         _dump_fiche_sans_saison(page_html, url, {
@@ -2843,6 +2912,7 @@ async def run_scraper(args):
         updated_count = 0
         unchanged_count = 0
         stale_count = 0
+        scans_only_count = 0  # V2.27 — fiches webtoon rejetées à la fiche
         start_time = int(time.time())
 
         # V2.24-F1 — DEADLINE PROPRE : le run 205 a été tué par le cap job
@@ -2899,6 +2969,26 @@ async def run_scraper(args):
                 # on compte ; un ratio élevé = problème global → abort.
                 stale_count += 1
                 log.warning("  ⚠ Fiche non conforme (state inchangé) : %s", e)
+                continue
+            except AnimePageScanOnly as e:
+                # V2.27 — fiche scan/webtoon entrée au catalogue (badge absent
+                # + slug simple) : JAMAIS dumpée en diag ni écrite au state.
+                # L'entrée laissée par un run antérieur (leak V2.26) est
+                # PURGÉE — sauf si elle a réellement des saisons vidéo.
+                scans_only_count += 1
+                old_scan = state["animes_scraped"].get(url) or {}
+                if (old_scan.get("data") or {}).get("seasons"):
+                    log.warning(
+                        "  ⚠ fiche scan/webtoon mais %d saison(s) au state — "
+                        "conservée : %s",
+                        len(old_scan["data"]["seasons"]), e)
+                else:
+                    if url in state["animes_scraped"]:
+                        state["animes_scraped"].pop(url, None)
+                        log.info("  🚫 fiche scan/webtoon ignorée + PURGE state "
+                                 "(leak antérieur) : %s", e)
+                    else:
+                        log.info("  🚫 fiche scan/webtoon ignorée : %s", e)
                 continue
             except Exception as e:
                 log.error("  ✗ Erreur scrape %s : %s", url, e)
@@ -3012,6 +3102,7 @@ async def run_scraper(args):
             "updated": updated_count,
             "unchanged": unchanged_count,
             "stale": stale_count,
+            "scans_only": scans_only_count,  # V2.27
             "deadline_hit": deadline_hit,   # V2.24-F1
             "req_count": client.req_count,
             "duration_s": int(time.time()) - start_time,
@@ -3034,11 +3125,12 @@ async def run_scraper(args):
             "   Animes mis à jour : %d\n"
             "   Animes inchangés : %d\n"
             "   Fiches non conformes (state inchangé) : %d\n"
+            "   Fiches scan/webtoon ignorées (state purgé si antérieur) : %d\n"
             "   Fiches re-scrapées SANS saison : %d / %d\n"
             "   Total DB : %d animes, %d épisodes\n"
             "   Durée : %d s",
             client.req_count, args.mode, new_count, updated_count,
-            unchanged_count, stale_count,
+            unchanged_count, stale_count, scans_only_count,
             sum(1 for a in animes_out if not a.get("seasons")),
             len(animes_out),
             animes_total, episodes_total,

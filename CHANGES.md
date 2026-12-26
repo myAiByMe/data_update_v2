@@ -1,3 +1,49 @@
+# V2.27 — STOP aux webtoons (détection fiche-level, catch-all)
+
+**Date : 2026-12-26 — retour du run local V2.26 (« nettement plus rapide, mais ça scrappe les webcomiques »)**
+
+## Le défaut confirmé par le run réel
+
+La V2.26 lisait le type des cartes `fragment.php` dans le **texte** des
+badges `.as-badge`, avec repli heuristique slug (`-scan`, `/scans/`,
+`webtoon`) puis **défaut « Anime »**. Les webtoons récents n'ont NI badge
+texte lisible NI slug marqué (ex. `after-rebirth-i-used-mirror-reversal-for-vengeance`,
+slug simple sans aucun marqueur) → défaut « Anime » → fiche scrapée →
+0 saison vidéo → **diag dump** `diagnostics/auto_<slug>.html` + entrée
+0 saison au state → DB → fiches fantômes dans l'app.
+
+> La ligne `📋 diag dump → diagnostics/auto_…html (0 saison)` du log est
+> l'auto-diagnostic V2.21 (HTML de toute fiche finissant à 0 saison, ≤ 25
+> par run) : elle n'est pas une erreur — et pour un webtoon ce n'est même
+> pas une anomalie. Le `id=499800914]` collé devant est le postfix tqdm
+> (ID stable de la fiche), pas un code d'erreur.
+
+## Fixes V2.27 (2 couches indépendantes)
+
+- **FICHE (déterministe, catch-all)** — `_fiche_est_scan_only()` :
+  parseur à 0 saison + panneaux scan/webtoon présents
+  (`panneauScan*`/`panneauWebtoon*`, variants `oePanneauScan`…) + AUCUN
+  autre panneau vidéo (leurres `/*…*/` exclus) + aucun lien statique
+  `saison-N` → `AnimePageScanOnly` : fiche **ignorée, jamais dumpée,
+  jamais écrite au state** ; l'entrée state laissée par un run antérieur
+  (leak V2.26) est **purgée** — sauf si elle a réellement des saisons
+  (garde anti-perte). Une fiche anime dont le parseur échouerait reste un
+  cas de diag (pas d'exclusion abusive).
+- **FRAGMENT** — le type est aussi lu dans la **CLASSE** des badges
+  (design 2025 : `as-badge-anime` / `as-badge-webtoon`, cf. parseur
+  `as-carte-oeuvre`), pas seulement dans leur texte ; le texte reste le
+  2e signal, l'heuristique slug le 3e.
+- Récap de fin de run enrichi (`Fiches scan/webtoon ignorées`) et
+  `run_history.scans_only`.
+- `+10 tests` (`tests/test_scan_fiches.py`) → suite complète à passer.
+
+## Nettoyage du state après un run V2.26 « fuité »
+
+Les webtoons déjà entrés au state sont prioritaires dans la rotation
+(0 saison) : ils seront re-visités puis **purgés automatiquement** par la
+couche fiche. Pour un nettoyage immédiat : un run `--mode full` (rapide
+depuis V2.24/V2.25) purge tout en une passe et reconstruit la DB sans eux.
+
 # V2.26 — Anti-fuite scans sur la route fragment.php (audit indépendant)
 
 **Date : 2026-12-26 — audit de la V2.25 (code + comparaison fork TMCooper)**
